@@ -1,0 +1,1617 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Fling Things and People</title>
+    <!-- Tailwind CSS for basic styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Three.js Library -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- Cannon.js Library for Physics -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/cannon.js/0.6.2/cannon.min.js"></script>
+    <style>
+        /* Essential styles for fullscreen and canvas */
+        body { margin: 0; overflow: hidden; font-family: 'Inter', sans-serif; cursor: default; }
+        canvas { display: block; }
+        /* Styling for the instructions overlay */
+        #instructions {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            background-color: rgba(0, 0, 0, 0.75);
+            z-index: 10;
+            transition: opacity 0.3s;
+            cursor: pointer;
+        }
+        /* Styling for the crosshair */
+        #crosshair {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            pointer-events: none; /* Allows clicks to pass through */
+            z-index: 20;
+            transition: opacity 0.3s;
+        }
+        #crosshair-dot {
+            width: 4px;
+            height: 4px;
+            background-color: white;
+            border-radius: 50%;
+            box-shadow: 0 0 1px 1px rgba(0, 0, 1, 0.5);
+        }
+        /* Status display for the ragdoll */
+        #ragdoll-status {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            padding: 8px 12px;
+            border-radius: 8px;
+            font-weight: bold;
+            color: white;
+            background-color: #4CAF50; /* Green for Standing */
+            font-family: 'Inter', sans-serif;
+            z-index: 20;
+            transition: background-color 0.3s;
+        }
+        
+        /* Status display for mode */
+        #building-status {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            padding: 8px 12px;
+            border-radius: 8px;
+            font-weight: bold;
+            color: white;
+            background-color: #1e88e5; /* Blue for Grab Mode */
+            font-family: 'Inter', sans-serif;
+            z-index: 20;
+            transition: background-color 0.3s;
+        }
+    </style>
+</head>
+<body class="bg-gray-900">
+
+    <!-- Minimal Instruction Overlay to require user gesture -->
+    <div id="instructions" class="absolute inset-0 flex items-center justify-center bg-gray-900 bg-opacity-75 z-20 transition-opacity duration-300">
+        <div class="p-6 bg-gray-800 text-white rounded-xl shadow-2xl text-center border-2 border-purple-500 max-w-lg">
+            <p class="text-xl font-extrabold mb-2 text-purple-300">Click to Start</p>
+            <p class="text-base text-gray-300">WASD, Spacebar to jump. **T to Respawn all.** ESC to unlock.</p>
+            
+            <p class="text-lg font-bold text-red-400 mt-4">BUILDING & MANIPULATION</p>
+
+            <div class="grid grid-cols-2 gap-4 mt-2">
+                <div>
+                    <p class="text-sm font-bold text-yellow-300">FORCE GRAB DISTANCE:</p>
+                    <p class="text-xs text-gray-300">Up/Down Arrow: Farther/Closer (or Scroll Wheel)</p>
+                    <p class="text-xs text-orange-300 font-bold mt-1">Left Click: Grab/Release</p>
+                </div>
+                <div>
+                    <p class="text-sm font-bold text-cyan-300">BUILDING MODE:</p>
+                    <p class="text-xs text-gray-300">1: Wall, 2: Platform, 3: Ramp</p>
+                    <p class="text-xs text-lime-300 font-bold mt-1">Left Click to Place</p>
+                </div>
+                <div class="col-span-2">
+                    <p class="text-sm font-bold text-pink-300">OBJECT ROTATION MODE:</p>
+                    <p class="text-xs text-gray-300">**R Key:** Look at structural block & press R to TOGLE Rotation Mode.</p>
+                    <p class="text-xs text-gray-300">**Arrows (in Rotation Mode):** Pitch (Up/Down) & Yaw (Left/Right) Rotation.</p>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Crosshair Element -->
+    <div id="crosshair" class="opacity-0">
+        <div id="crosshair-dot"></div>
+    </div>
+
+    <!-- Ragdoll Status Display -->
+    <div id="ragdoll-status">Ragdoll Status: STANDING</div>
+    
+    <!-- Building/Rotation Status Display -->
+    <div id="building-status">Mode: GRAB</div>
+
+    <script>
+        // Global variables for Three.js and Cannon.js
+        let scene, camera, renderer;
+        let world, playerBody, directionalLight; 
+        let standardMaterial; 
+        let pitchObject, yawObject, playerShadowMesh; 
+        
+        // --- Interactive Objects (Cube, Sphere, Platforms) ---
+        let interactiveObjects = []; 
+        let structuralObjects = []; 
+        let floatingPlatform = null; 
+        
+        // --- Ground Tracking for Moving Platforms FIX ---
+        let currentGroundBody = null;
+        let groundBodyCheckTimer = 0;
+        const GROUND_TIMER_DELAY = 0.1; // seconds
+        
+        // --- Ragdoll Globals ---
+        let ragdollBodies = [];
+        let ragdollMeshes = [];
+        let ragdollConstraints = [];
+        
+        // Define joint stiffness angles
+        const RAGDOLL_ANGLE_FLOPPY = Math.PI / 3; 
+        const RAGDOLL_ANGLE_STIFF = Math.PI / 16; 
+        const TORSO_ANGULAR_DAMPING = 0.98; 
+        const FLOPPY_ANGULAR_DAMPING = 0.01; 
+
+        // Ragdoll States (Simple two modes)
+        const STATE_STANDING = 'STANDING';
+        const STATE_FLOPPY = 'FLOPPY';
+        let ragdollCurrentState = STATE_STANDING;
+        
+        // --- Building & Preview Globals ---
+        let ghostMesh = null; // The preview mesh
+        let currentBuildingType = null; // 'wall', 'floor', or 'ramp'
+        let currentPlacement = { position: new THREE.Vector3(), quaternion: new CANNON.Quaternion() };
+
+        // --- Rotation Globals ---
+        let isRotating = false;
+        let rotatingObject = null;
+        const ROTATION_RATE = Math.PI * 0.5; // Half a radian per second (approx 28 degrees)
+        
+        // --- Cloud Material Global for efficiency ---
+        let cloudMaterial;
+
+        // ------------------------
+
+        // --- Environment Constants ---
+        const GROUND_SIZE = 100; 
+        const RESPAWN_HEIGHT = -10; 
+
+        // Ragdoll initial position constants
+        const RAGDOLL_START_X = 10; 
+        const RAGDOLL_START_Y = 1.6; 
+        const RAGDOLL_START_Z = 0; 
+        // -----------------------------
+        
+        // --- Object Constants ---
+        const SHAPE_MASS = 50; 
+        const CUBE_SIZE = 2; 
+        
+        // Building Constants
+        const BUILD_DISTANCE = 8;      
+        const BLOCK_SIZE = 4;          
+        const WALL_THICKNESS = 0.3;    
+        const RAMP_HEIGHT = 2;         
+        const RAMP_LENGTH = 4;         
+        // --------------------------
+
+        // --- Platform Constants ---
+        const PLATFORM_COUNT = 1; 
+        const PLATFORM_SIZE = new THREE.Vector3(3.5, 0.5, 3.5); 
+        const PLATFORM_HEIGHT = PLATFORM_SIZE.y; 
+        // --------------------------
+        
+        // Input and physics constants
+        let inputState = { 
+            w: false, a: false, s: false, d: false, space: false, canJump: true, 
+            arrowLeft: false, arrowRight: false, // For Rotation
+            arrowUp: false, arrowDown: false,    // For Holding Distance or Rotation
+        };
+        let prevTime = performance.now();
+        const moveSpeed = 60; 
+        const jumpVelocity = 20; 
+        const airControlSpeed = 10; 
+        const playerHeight = 1.8;
+        const playerRadius = 0.5;
+
+        // --- Globals for Force Grab ---
+        let raycaster;
+        let isHolding = false;
+        let grabbedObject = null; 
+        let grabConstraint = null; 
+        let grabPointBody = null; 
+        let heldDistance = 5; 
+        const MIN_HELD_DISTANCE = 2;
+        const MAX_HELD_DISTANCE = 20;
+        const SCROLL_DISTANCE_MULTIPLIER = 0.05; 
+        const ARROW_KEY_DISTANCE_RATE = 10; // Rate of distance change per second (m/s)
+        // --- End Globals ---
+
+
+        // --- Ragdoll Part Configurations ---
+        const partConfigs = [
+            { name: "Head", size: new THREE.Vector3(0.4, 0.4, 0.4), mass: 1, color: 0xffe082, index: 0 }, 
+            { name: "Torso", size: new THREE.Vector3(0.8, 0.8, 0.4), mass: 4, color: 0x4dd0e1, index: 1 }, 
+            { name: "L_Arm", size: new THREE.Vector3(0.4, 0.8, 0.4), mass: 2, color: 0xffb74d, index: 2 }, 
+            { name: "R_Arm", size: new THREE.Vector3(0.4, 0.8, 0.4), mass: 2, color: 0xffb74d, index: 3 }, 
+            { name: "L_Leg", size: new THREE.Vector3(0.4, 0.8, 0.4), mass: 3, color: 0x8bc34a, index: 4 }, 
+            { name: "R_Leg", size: new THREE.Vector3(0.4, 0.8, 0.4), mass: 3, color: 0x8bc34a, index: 5 }, 
+        ];
+
+
+        // --- Utility Functions ---
+
+        /**
+         * Updates the mode overlay text and color.
+         */
+        function updateModeOverlay() {
+            const statusDiv = document.getElementById('building-status');
+            
+            if (isRotating) {
+                statusDiv.textContent = `Mode: ROTATION | R to LOCK | Use Arrows`;
+                statusDiv.style.backgroundColor = '#E91E63'; // Pink for Rotation
+            } else if (currentBuildingType) {
+                statusDiv.textContent = `Mode: PLACE (${currentBuildingType.toUpperCase()}) | CLICK TO PLACE (FREE PLACEMENT)`;
+                statusDiv.style.backgroundColor = '#FFC107'; // Yellow/Amber
+            } else if (isHolding) {
+                statusDiv.textContent = "Mode: GRAB (HOLDING)";
+                statusDiv.style.backgroundColor = '#FF5722'; // Deep Orange
+            } else {
+                statusDiv.textContent = "Mode: GRAB | CLICK TO GRAB";
+                statusDiv.style.backgroundColor = '#1e88e5'; // Blue
+            }
+        }
+        
+        /**
+         * Creates a large inverted sphere with a vertex color gradient to simulate a sky.
+         */
+        function createGradientSky() {
+            const skyGeo = new THREE.SphereGeometry(600, 32, 15);
+            const skyMat = new THREE.MeshBasicMaterial({ side: THREE.BackSide, vertexColors: true });
+
+            const skyMesh = new THREE.Mesh(skyGeo, skyMat);
+            scene.add(skyMesh);
+
+            // Apply vertex colors for gradient effect
+            const colors = [];
+            const colorTop = new THREE.Color(0x0077ff);    
+            const colorHorizon = new THREE.Color(0x00ffff); 
+            
+            const positionAttribute = skyGeo.attributes.position;
+            const vertexCount = positionAttribute.count;
+
+            for (let i = 0; i < vertexCount; i++) {
+                const y = positionAttribute.getY(i);
+                const normalizedY = (y + 600) / 1200; 
+                const blendFactor = Math.pow(normalizedY, 1.5); 
+
+                const color = new THREE.Color();
+                color.copy(colorHorizon).lerp(colorTop, blendFactor); 
+                
+                colors.push(color.r, color.g, color.b);
+            }
+
+            skyGeo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+        }
+        
+        /**
+         * Creates a stylized, static cloud using multiple low-poly spheres.
+         */
+        function createCloud(position, scale = 1) {
+            // Reusing the global cloudMaterial for efficiency
+            if (!cloudMaterial) return; 
+
+            const sphereGeometry = new THREE.SphereGeometry(1, 8, 8); 
+            const cloudGroup = new THREE.Group();
+
+            // Cloud segment configurations
+            const segments = [
+                { size: 1.5 * scale, x: 0, y: 0, z: 0 },
+                { size: 1.0 * scale, x: 1 * scale, y: 0.2 * scale, z: 0.3 * scale },
+                { size: 1.2 * scale, x: -0.8 * scale, y: 0.5 * scale, z: -0.1 * scale },
+                { size: 0.8 * scale, x: 0.5 * scale, y: 0.8 * scale, z: -0.5 * scale },
+                { size: 0.9 * scale, x: -0.2 * scale, y: -0.3 * scale, z: 1 * scale },
+            ];
+
+            segments.forEach(seg => {
+                const mesh = new THREE.Mesh(sphereGeometry, cloudMaterial); // Use shared material
+                mesh.scale.set(seg.size, seg.size * 0.8, seg.size);
+                mesh.position.set(seg.x, seg.y, seg.z);
+                mesh.castShadow = false; 
+                mesh.receiveShadow = false;
+                cloudGroup.add(mesh);
+            });
+
+            cloudGroup.position.copy(position);
+            scene.add(cloudGroup);
+        }
+        
+        /**
+         * Creates 1000 clouds scattered throughout the sky volume with randomized positions and scales.
+         */
+        function createClouds() {
+            const numClouds = 1000; // Increased count to 1000
+            const baseHeight = 50;  // Start generating clouds above the ground
+            const heightRange = 150; // Vertical spread (up to y=200)
+            const spread = 800; // Large horizontal spread
+
+            for (let i = 0; i < numClouds; i++) {
+                const x = (Math.random() - 0.5) * spread;
+                // Distribute vertically from baseHeight up to baseHeight + heightRange
+                const y = baseHeight + Math.random() * heightRange; 
+                const z = (Math.random() - 0.5) * spread;
+                const scale = 2 + Math.random() * 8; 
+
+                createCloud(new THREE.Vector3(x, y, z), scale);
+            }
+        }
+
+
+        /**
+         * Creates a Cannon.js Body, Three.js Mesh, and adds them to the structural/interactive lists.
+         */
+        function createBuildingPiece(pieceType, position, quaternion) {
+            let geometry, bodyShape, size;
+            let color;
+            let pieceMass; 
+            
+            // Cannon.js Box uses half extents
+            switch (pieceType) {
+                case 'wall':
+                    size = new THREE.Vector3(BLOCK_SIZE, BLOCK_SIZE, WALL_THICKNESS);
+                    bodyShape = new CANNON.Box(new CANNON.Vec3(size.x / 2, size.y / 2, size.z / 2));
+                    color = 0x607d8b; 
+                    pieceMass = 80;
+                    break;
+                case 'floor':
+                    size = new THREE.Vector3(BLOCK_SIZE, WALL_THICKNESS, BLOCK_SIZE);
+                    bodyShape = new CANNON.Box(new CANNON.Vec3(size.x / 2, size.y / 2, size.z / 2));
+                    color = 0x795548; 
+                    pieceMass = 120;
+                    break;
+                case 'ramp':
+                    size = new THREE.Vector3(RAMP_LENGTH, RAMP_HEIGHT, BLOCK_SIZE);
+                    bodyShape = new CANNON.Box(new CANNON.Vec3(size.x / 2, size.y / 2, size.z / 2));
+                    color = 0xffa000; 
+                    pieceMass = 150;
+                    break;
+                default:
+                    return;
+            }
+
+            // 1. Three.js Mesh
+            geometry = new THREE.BoxGeometry(size.x, size.y, size.z);
+            const material = new THREE.MeshStandardMaterial({ 
+                color: color, 
+                metalness: 0.1, 
+                roughness: 0.8 
+            });
+            const mesh = new THREE.Mesh(geometry, material);
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            scene.add(mesh);
+
+            // 2. Cannon.js Body
+            const body = new CANNON.Body({ 
+                mass: pieceMass, 
+                type: CANNON.Body.DYNAMIC, 
+                fixedRotation: false, // Allow rotation
+                shape: bodyShape, 
+                material: standardMaterial,
+                linearDamping: 0.1,
+                angularDamping: 0.5
+            });
+            body.position.copy(position);
+            body.quaternion.copy(quaternion);
+            world.addBody(body);
+
+            // 3. Metadata
+            mesh.userData.physicsBody = body;
+            mesh.userData.isRagdollPart = false;
+            mesh.userData.isPlatform = true;
+
+            const structuralObject = { mesh, body, initialPosition: position.clone(), originalMass: pieceMass, isStructural: true };
+            structuralObjects.push(structuralObject);
+            interactiveObjects.push(structuralObject);
+
+            return structuralObject;
+        }
+
+        /**
+         * Calculates the position, rotation, and size for placing a building piece 
+         * BUILD_DISTANCE units in front of the camera, using free placement (no grid snapping).
+         */
+        function getPlacementPositionAndRotation(pieceType) {
+            const playerWorldPos = new THREE.Vector3();
+            camera.getWorldPosition(playerWorldPos);
+
+            const forwardVector = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+            // The position in front of the camera, floating in space
+            const placementPos = playerWorldPos.clone().add(forwardVector.multiplyScalar(BUILD_DISTANCE));
+
+            // Use the yaw rotation of the player for alignment
+            const yawRotation = yawObject.rotation.y;
+            let quaternion = new CANNON.Quaternion();
+            let size = new THREE.Vector3();
+
+            // --- Determine Size and Rotation (No Snapping) ---
+            switch (pieceType) {
+                case 'wall':
+                    size.set(BLOCK_SIZE, BLOCK_SIZE, WALL_THICKNESS);
+                    quaternion.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), yawRotation); 
+                    break;
+                case 'floor':
+                    size.set(BLOCK_SIZE, WALL_THICKNESS, BLOCK_SIZE);
+                    quaternion.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), yawRotation);
+                    break;
+                case 'ramp':
+                    size.set(RAMP_LENGTH, RAMP_HEIGHT, BLOCK_SIZE);
+                    const pitch = Math.PI / 4; 
+
+                    const yawQuat = new CANNON.Quaternion();
+                    yawQuat.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), yawRotation + Math.PI / 2);
+
+                    const pitchQuat = new CANNON.Quaternion();
+                    pitchQuat.setFromAxisAngle(new CANNON.Vec3(0, 0, 1), -pitch); 
+
+                    quaternion = yawQuat.mult(pitchQuat); 
+                    break;
+            }
+
+            // Return the position exactly where the raycast lands, without any grid adjustments.
+            return { position: placementPos, quaternion: quaternion, size: size };
+        }
+
+        /**
+         * Creates a transparent ghost mesh for the building preview.
+         */
+        function createGhostMesh(pieceType) {
+            releaseObject(); // Ensure we stop grabbing
+            exitRotationMode(); // Ensure we stop rotating
+            removeGhostMesh(); // Remove any existing ghost
+
+            let size;
+            let color;
+
+            switch (pieceType) {
+                case 'wall':
+                    size = new THREE.Vector3(BLOCK_SIZE, BLOCK_SIZE, WALL_THICKNESS);
+                    color = 0x607d8b;
+                    break;
+                case 'floor':
+                    size = new THREE.Vector3(BLOCK_SIZE, WALL_THICKNESS, BLOCK_SIZE);
+                    color = 0x795548;
+                    break;
+                case 'ramp':
+                    size = new THREE.Vector3(RAMP_LENGTH, RAMP_HEIGHT, BLOCK_SIZE);
+                    color = 0xffa000;
+                    break;
+                default:
+                    return;
+            }
+
+            const geometry = new THREE.BoxGeometry(size.x, size.y, size.z);
+            const material = new THREE.MeshBasicMaterial({ 
+                color: color,
+                transparent: true,
+                opacity: 0.4,
+                wireframe: true,
+                depthWrite: false 
+            });
+
+            ghostMesh = new THREE.Mesh(geometry, material);
+            scene.add(ghostMesh);
+            currentBuildingType = pieceType;
+        }
+
+        /**
+         * Removes the ghost mesh and exits building mode.
+         */
+        function removeGhostMesh() {
+            if (ghostMesh) {
+                scene.remove(ghostMesh);
+                ghostMesh.geometry.dispose();
+                if (ghostMesh.material.isMaterial) {
+                    ghostMesh.material.dispose();
+                } else {
+                    ghostMesh.material.forEach(m => m.dispose());
+                }
+                ghostMesh = null;
+            }
+            currentBuildingType = null;
+        }
+
+
+        // Logic to attempt grabbing a shape
+        function attemptGrab() {
+            // Can't grab if rotating
+            if (isRotating) return false;
+            
+            const allGrabbableMeshes = interactiveObjects.map(obj => obj.mesh).concat(ragdollMeshes);
+            if (allGrabbableMeshes.length === 0) return false;
+
+            raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+            
+            const intersects = raycaster.intersectObjects(allGrabbableMeshes, false); 
+
+            if (intersects.length > 0) {
+                const hit = intersects[0];
+                const mesh = hit.object;
+                const body = mesh.userData.physicsBody;
+
+                if (!body) return false; 
+
+                if (mesh.userData.isRagdollPart) {
+                    setJointStiffness(STATE_FLOPPY);
+                }
+
+                let foundObject = interactiveObjects.find(obj => obj.mesh === mesh);
+                if (!foundObject && mesh.userData.isRagdollPart) {
+                    foundObject = { mesh, body, initialPosition: {x: body.position.x, y: body.position.y, z: body.position.z} };
+                }
+
+                grabbedObject = foundObject;
+                if (!grabbedObject) return false; 
+
+                // Convert Three.js vector to Cannon.js vector
+                const grabPointTHREE = hit.point; 
+                const grabPointCANNON = new CANNON.Vec3(grabPointTHREE.x, grabPointTHREE.y, grabPointTHREE.z); 
+
+                // 1. Create the massless kinematic body (the 'Force' hand)
+                grabPointBody = new CANNON.Body({ mass: 0, type: CANNON.Body.KINEMATIC });
+                grabPointBody.position.copy(grabPointCANNON); 
+                world.addBody(grabPointBody);
+
+                // 2. Create the constraint to link the shape to the massless body
+                const localPivot = body.pointToLocalFrame(grabPointCANNON); 
+
+                // Use a PointToPointConstraint for the "force grab"
+                grabConstraint = new CANNON.PointToPointConstraint(
+                    body, localPivot,
+                    grabPointBody, new CANNON.Vec3(0, 0, 0)
+                );
+                world.addConstraint(grabConstraint);
+                isHolding = true;
+                
+                // 3. Calculate and store the initial distance from the player's camera
+                const playerWorldPosition = new THREE.Vector3();
+                camera.getWorldPosition(playerWorldPosition); 
+                heldDistance = grabPointTHREE.distanceTo(playerWorldPosition);
+                heldDistance = Math.max(MIN_HELD_DISTANCE, Math.min(MAX_HELD_DISTANCE, heldDistance)); 
+
+                // Reduce motion when grabbing
+                body.angularVelocity.set(0, 0, 0);
+                body.velocity.set(0, 0, 0);
+                
+                return true; 
+            }
+            return false; 
+        }
+
+        // Logic to release the currently grabbed object
+        function releaseObject() {
+            if (grabConstraint) {
+                world.removeConstraint(grabConstraint);
+                grabConstraint = null;
+            }
+            if (grabPointBody) {
+                world.removeBody(grabPointBody);
+                grabPointBody = null;
+            }
+            
+            if (grabbedObject && grabbedObject.mesh.userData.isRagdollPart) {
+                setJointStiffness(STATE_STANDING);
+            }
+            
+            isHolding = false;
+            grabbedObject = null;
+        }
+        
+        /**
+         * Attempts to start rotation mode by raycasting for a structural object.
+         */
+        function attemptStartRotation() {
+            releaseObject(); // Stop grabbing
+            removeGhostMesh(); // Stop building
+
+            // Find all structural meshes
+            const structuralMeshes = structuralObjects.map(obj => obj.mesh);
+            if (structuralMeshes.length === 0) return false;
+
+            raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+            const intersects = raycaster.intersectObjects(structuralMeshes, false); 
+
+            if (intersects.length > 0) {
+                const mesh = intersects[0].object;
+                const foundObject = structuralObjects.find(obj => obj.mesh === mesh);
+
+                if (!foundObject) return false; 
+
+                rotatingObject = foundObject;
+                isRotating = true;
+                
+                // Switch the body to KINEMATIC (mass=0, type=KINEMATIC) to lock it in place
+                rotatingObject.body.type = CANNON.Body.KINEMATIC;
+                rotatingObject.body.velocity.set(0, 0, 0);
+                rotatingObject.body.angularVelocity.set(0, 0, 0);
+                
+                return true; 
+            }
+            return false;
+        }
+
+        /**
+         * Exits rotation mode, setting the object back to dynamic physics.
+         */
+        function exitRotationMode() {
+            if (rotatingObject) {
+                // Restore the body to DYNAMIC
+                rotatingObject.body.type = CANNON.Body.DYNAMIC;
+                rotatingObject = null;
+            }
+            isRotating = false;
+        }
+
+        function setupControls() {
+            const element = document.body;
+            const instructions = document.getElementById('instructions');
+            const crosshair = document.getElementById('crosshair');
+            
+            instructions.addEventListener('click', () => {
+                element.requestPointerLock();
+            }, false);
+
+            document.addEventListener('mousedown', (event) => {
+                if (document.pointerLockElement !== element) {
+                    return;
+                }
+                
+                if (event.button === 0) {
+                    if (isRotating) {
+                        // Rotation mode active: Left click does nothing in rotation mode
+                        return;
+                    } else if (currentBuildingType && ghostMesh) {
+                        // PLACE ACTION: If in building mode, place the piece.
+                        createBuildingPiece(
+                            currentBuildingType, 
+                            currentPlacement.position, 
+                            currentPlacement.quaternion
+                        );
+                        removeGhostMesh(); // Exit building mode after placing
+                    } else if (isHolding) {
+                        // GRAB ACTION: Release the grabbed object.
+                        releaseObject();
+                    } else {
+                        // GRAB ACTION: Attempt to grab an object.
+                        attemptGrab();
+                    }
+                    updateModeOverlay();
+                }
+            }, false);
+            
+            document.addEventListener('wheel', onMouseWheel, false);
+            document.addEventListener('pointerlockchange', () => {
+                if (document.pointerLockElement === element) {
+                    instructions.style.opacity = '0';
+                    instructions.style.pointerEvents = 'none'; 
+                    crosshair.style.opacity = '1'; 
+                    document.addEventListener('mousemove', onMouseMove, false);
+                } else {
+                    releaseObject(); 
+                    exitRotationMode(); // Also exit rotation mode on ESC
+                    removeGhostMesh(); // Also exit building mode on ESC
+                    instructions.style.opacity = '1';
+                    instructions.style.pointerEvents = 'auto'; 
+                    crosshair.style.opacity = '0'; 
+                    document.removeEventListener('mousemove', onMouseMove, false);
+                }
+                updateModeOverlay();
+            }, false);
+
+            document.addEventListener('keydown', onKeyDown, false);
+            document.addEventListener('keyup', onKeyUp, false);
+
+            playerBody.addEventListener('collide', (event) => {
+                const contact = event.contact;
+                
+                // If the collision normal points up (Y > 0.5), we are standing on it
+                if (contact.ni.y > 0.5) { 
+                    inputState.canJump = true;
+                    // Update the body we are currently standing on
+                    currentGroundBody = event.body;
+                    groundBodyCheckTimer = GROUND_TIMER_DELAY; 
+                }
+            });
+        }
+
+        function onMouseWheel(event) {
+            if (document.pointerLockElement === document.body && isHolding) {
+                // Scroll up (negative delta) means farther (increase heldDistance)
+                heldDistance -= event.deltaY * SCROLL_DISTANCE_MULTIPLIER; 
+                heldDistance = Math.max(MIN_HELD_DISTANCE, Math.min(MAX_HELD_DISTANCE, heldDistance)); 
+                event.preventDefault(); 
+            }
+        }
+
+        function onMouseMove(event) {
+            if (document.pointerLockElement === document.body) {
+                const movementX = event.movementX || event.mozMovementX || event.webkitMovementX || 0;
+                const movementY = event.movementY || event.mozMovementY || event.webkitMovementY || 0;
+
+                yawObject.rotation.y -= movementX * 0.002;
+
+                pitchObject.rotation.x -= movementY * 0.002;
+                pitchObject.rotation.x = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, pitchObject.rotation.x));
+            }
+        }
+
+        function onKeyDown(event) {
+            if (document.pointerLockElement !== document.body) return;
+
+            // Handle building keys (1, 2, 3)
+            switch (event.key.toLowerCase()) {
+                case '1':
+                    releaseObject(); 
+                    exitRotationMode();
+                    createGhostMesh('wall');
+                    updateModeOverlay();
+                    break;
+                case '2':
+                    releaseObject();
+                    exitRotationMode();
+                    createGhostMesh('floor');
+                    updateModeOverlay();
+                    break;
+                case '3':
+                    releaseObject();
+                    exitRotationMode();
+                    createGhostMesh('ramp');
+                    updateModeOverlay();
+                    break;
+                case 'w': inputState.w = true; break;
+                case 'a': inputState.a = true; break;
+                case 's': inputState.s = true; break;
+                case 'd': inputState.d = true; break;
+                case ' ': // Spacebar for jump
+                    if (inputState.canJump) {
+                        playerBody.velocity.y = jumpVelocity;
+                        inputState.canJump = false; 
+                    }
+                    break;
+                case 't': // T key to respawn all (replaces old R)
+                    fullRespawn();
+                    event.preventDefault();
+                    break;
+                case 'r': // R key to toggle rotation mode
+                    if (isRotating) {
+                        exitRotationMode();
+                    } else {
+                        attemptStartRotation();
+                    }
+                    updateModeOverlay();
+                    event.preventDefault();
+                    break;
+                case 'arrowup': 
+                    inputState.arrowUp = true; 
+                    event.preventDefault(); 
+                    break;
+                case 'arrowdown': 
+                    inputState.arrowDown = true; 
+                    event.preventDefault(); 
+                    break;
+                case 'arrowleft': 
+                    inputState.arrowLeft = true; 
+                    event.preventDefault(); 
+                    break;
+                case 'arrowright': 
+                    inputState.arrowRight = true; 
+                    event.preventDefault(); 
+                    break;
+            }
+            
+            if (['w', 'a', 's', 'd', ' '].includes(event.key.toLowerCase())) {
+                 event.preventDefault(); 
+            }
+        }
+
+        function onKeyUp(event) {
+            switch (event.key.toLowerCase()) {
+                case 'w': inputState.w = false; break;
+                case 'a': inputState.a = false; break;
+                case 's': inputState.s = false; break;
+                case 'd': inputState.d = false; break;
+                case 'arrowup': inputState.arrowUp = false; break;
+                case 'arrowdown': inputState.arrowDown = false; break;
+                case 'arrowleft': inputState.arrowLeft = false; break;
+                case 'arrowright': inputState.arrowRight = false; break;
+            }
+        }
+        
+        /**
+         * Applies rotation to the rotating object if in rotation mode.
+         */
+        function updateRotation(delta) {
+            if (!isRotating || !rotatingObject) return;
+            
+            const body = rotatingObject.body;
+            let rotationChange = new CANNON.Quaternion();
+            const angle = ROTATION_RATE * delta;
+            
+            // Yaw (Y-axis, World/Global Up)
+            if (inputState.arrowRight) {
+                rotationChange.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), -angle);
+                body.quaternion = rotationChange.mult(body.quaternion);
+            } else if (inputState.arrowLeft) {
+                rotationChange.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), angle);
+                body.quaternion = rotationChange.mult(body.quaternion);
+            }
+            
+            // Pitch (Local X-axis)
+            if (inputState.arrowUp) {
+                // Get the local X-axis (right vector)
+                const localXAxis = body.quaternion.vmult(new CANNON.Vec3(1, 0, 0));
+                rotationChange.setFromAxisAngle(localXAxis, angle);
+                body.quaternion = rotationChange.mult(body.quaternion);
+            } else if (inputState.arrowDown) {
+                // Get the local X-axis (right vector)
+                const localXAxis = body.quaternion.vmult(new CANNON.Vec3(1, 0, 0));
+                rotationChange.setFromAxisAngle(localXAxis, -angle);
+                body.quaternion = rotationChange.mult(body.quaternion);
+            }
+        }
+
+
+        // --- Game Loop and Physics Update ---
+        
+        function updateMovement(delta) {
+            let moveX = 0;
+            let moveZ = 0;
+
+            const currentMoveSpeed = inputState.canJump ? moveSpeed : airControlSpeed;
+            
+            const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(yawObject.quaternion);
+            const sideways = new THREE.Vector3(1, 0, 0).applyQuaternion(yawObject.quaternion);
+
+            if (inputState.w) {
+                moveX += forward.x;
+                moveZ += forward.z;
+            }
+            if (inputState.s) {
+                moveX -= forward.x;
+                moveZ -= forward.z;
+            }
+            if (inputState.a) {
+                moveX -= sideways.x;
+                moveZ -= sideways.z;
+            }
+            if (inputState.d) {
+                moveX += sideways.x;
+                moveZ += sideways.z;
+            }
+
+            const movementVector = new THREE.Vector2(moveX, moveZ);
+            if (movementVector.lengthSq() > 0) {
+                movementVector.normalize();
+                moveX = movementVector.x;
+                moveZ = movementVector.y;
+            }
+
+            // Calculate the desired walk velocity RELATIVE to the ground
+            const targetVelocityX = moveX * currentMoveSpeed;
+            const targetVelocityZ = moveZ * currentMoveSpeed;
+
+            // --- Moving Platform Correction FIX ---
+            let groundVelX = 0;
+            let groundVelZ = 0;
+            
+            // Check if we are currently standing on a body that is not the static ground plane (mass > 0)
+            if (currentGroundBody && currentGroundBody.mass > 0) {
+                groundVelX = currentGroundBody.velocity.x;
+                groundVelZ = currentGroundBody.velocity.z;
+            }
+
+            // The final player velocity is the desired walk speed (relative to the ground) 
+            // PLUS the absolute horizontal velocity of the ground body.
+            playerBody.velocity.x = targetVelocityX + groundVelX;
+            playerBody.velocity.z = targetVelocityZ + groundVelZ;
+            // -------------------------------------
+
+            yawObject.position.copy(playerBody.position);
+            playerShadowMesh.position.x = playerBody.position.x;
+            playerShadowMesh.position.z = playerBody.position.z;
+        }
+
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const time = performance.now();
+            const delta = (time - prevTime) / 1000;
+            
+            // Step 1: Update ground body tracking timer
+            if (groundBodyCheckTimer > 0) {
+                groundBodyCheckTimer -= delta;
+            } else {
+                // If the timer runs out without a fresh collision, assume we left the ground.
+                currentGroundBody = null;
+            }
+
+            world.step(1 / 60, delta, 3);
+            
+            // 2. Apply Rotation changes if in rotation mode
+            updateRotation(delta);
+
+            // 3. Update Ghost Mesh Preview Position
+            if (currentBuildingType && ghostMesh) {
+                const placementData = getPlacementPositionAndRotation(currentBuildingType);
+                currentPlacement.position.copy(placementData.position);
+                currentPlacement.quaternion.copy(placementData.quaternion);
+                
+                ghostMesh.position.copy(currentPlacement.position);
+                ghostMesh.quaternion.set(
+                    currentPlacement.quaternion.x,
+                    currentPlacement.quaternion.y,
+                    currentPlacement.quaternion.z,
+                    currentPlacement.quaternion.w
+                );
+            }
+
+            // 4. Update Force Grab Position (if holding)
+            if (isHolding && grabPointBody) {
+                // Adjust held distance using arrow keys (Rate adjusted by delta)
+                if (inputState.arrowUp) {
+                    heldDistance += ARROW_KEY_DISTANCE_RATE * delta; 
+                }
+                if (inputState.arrowDown) {
+                    heldDistance -= ARROW_KEY_DISTANCE_RATE * delta; 
+                }
+                
+                // Clamp the distance
+                heldDistance = Math.max(MIN_HELD_DISTANCE, Math.min(MAX_HELD_DISTANCE, heldDistance)); 
+                
+                const targetPos = new THREE.Vector3(0, 0, -heldDistance); 
+                camera.localToWorld(targetPos); 
+                
+                // Smoothly move the grab point towards the target position
+                const currentPos = grabPointBody.position;
+                currentPos.x += (targetPos.x - currentPos.x) * 0.5;
+                currentPos.y += (targetPos.y - currentPos.y) * 0.5;
+                currentPos.z += (targetPos.z - currentPos.z) * 0.5;
+                
+                grabPointBody.position.copy(currentPos);
+            }
+
+            // 5. Player Movement Update
+            if (document.pointerLockElement === document.body) {
+                updateMovement(delta);
+            } else {
+                playerBody.velocity.x = 0;
+                playerBody.velocity.z = 0;
+            }
+
+            // 6. Update Mesh Positions & Respawn Checks
+            const allDynamicObjects = interactiveObjects; 
+            allDynamicObjects.forEach(obj => {
+                const mesh = obj.mesh;
+                const body = obj.body;
+                
+                mesh.position.copy(body.position);
+                mesh.quaternion.copy(body.quaternion);
+
+                // Check if the object needs to be reset (only non-structural objects)
+                if (body.position.y < RESPAWN_HEIGHT && !obj.isStructural) {
+                    if (isHolding && grabbedObject && grabbedObject.body === body) {
+                        releaseObject();
+                    }
+                    
+                    body.position.set(obj.initialPosition.x, obj.initialPosition.y, obj.initialPosition.z);
+                    body.velocity.set(0, 0, 0);
+                    body.angularVelocity.set(0, 0, 0);
+                    body.quaternion.set(0, 0, 0, 1);
+                } 
+            });
+
+            // Ragdoll Parts Update and Respawn Check
+            let shouldRespawnRagdoll = false;
+            for (let i = 0; i < ragdollBodies.length; i++) {
+                const body = ragdollBodies[i];
+                ragdollMeshes[i].position.copy(body.position);
+                ragdollMeshes[i].quaternion.copy(body.quaternion);
+                if (body.position.y < RESPAWN_HEIGHT) {
+                    shouldRespawnRagdoll = true;
+                    break;
+                }
+            }
+            if (shouldRespawnRagdoll) {
+                releaseObject(); 
+                buildRagdoll(RAGDOLL_START_X, RAGDOLL_START_Y, RAGDOLL_START_Z);
+            }
+
+            // 7. Player Respawn Check
+            if (playerBody.position.y < RESPAWN_HEIGHT) {
+                respawnPlayerToCenter(); 
+            }
+            
+            // 8. Update UI
+            updateStatusOverlay();
+            updateModeOverlay();
+
+
+            // 9. Render the scene
+            renderer.render(scene, camera);
+
+            prevTime = time;
+        }
+        
+        // --- Rest of the Boilerplate and Setup Functions (Continued) ---
+        
+        /**
+         * Creates a simple checkerboard texture using Canvas for the ground.
+         */
+        function createCheckerboardTexture(size = 256, divisions = 8, color1 = '#202020', color2 = '#353535') {
+            const canvas = document.createElement('canvas');
+            canvas.width = size;
+            canvas.height = size;
+            const context = canvas.getContext('2d');
+            const tileSize = size / divisions;
+            for (let i = 0; i < divisions; i++) {
+                for (let j = 0; j < divisions; j++) {
+                    context.fillStyle = (i + j) % 2 === 0 ? color1 : color2;
+                    context.fillRect(i * tileSize, j * tileSize, tileSize, tileSize);
+                }
+            }
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.wrapS = THREE.RepeatWrapping;
+            texture.wrapT = THREE.RepeatWrapping;
+            texture.repeat.set(GROUND_SIZE / 4, GROUND_SIZE / 4); 
+            return texture;
+        }
+
+        /**
+         * Creates a canvas texture with a smiley face drawn on it.
+         */
+        function createSmileyTexture(size = 64, colorHex) {
+            const canvas = document.createElement('canvas');
+            canvas.width = size;
+            canvas.height = size;
+            const context = canvas.getContext('2d');
+            
+            // Convert THREE.js color hex to CSS hex string
+            const color = `#${colorHex.toString(16).padStart(6, '0')}`;
+            
+            // 1. Background (Skin color)
+            context.fillStyle = color;
+            context.fillRect(0, 0, size, size);
+
+            // 2. Eyes
+            const center = size / 2;
+            const eyeSize = size * 0.08;
+            const eyeOffset = size * 0.2;
+            
+            context.fillStyle = 'black';
+            
+            // Left Eye
+            context.beginPath();
+            context.arc(center - eyeOffset, center - eyeOffset * 0.5, eyeSize, 0, Math.PI * 2, true);
+            context.fill();
+            
+            // Right Eye
+            context.beginPath();
+            context.arc(center + eyeOffset, center - eyeOffset * 0.5, eyeSize, 0, Math.PI * 2, true);
+            context.fill();
+
+            // 3. Smile
+            const mouthWidth = size * 0.4;
+            const mouthY = center + size * 0.1;
+            
+            context.strokeStyle = 'black';
+            context.lineWidth = size * 0.04;
+            context.lineCap = 'round';
+            
+            context.beginPath();
+            // Draw a semicircle for the smile
+            context.arc(center, mouthY, mouthWidth / 2, 0, Math.PI, false); 
+            context.stroke();
+
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        /**
+         * Updates the status overlay text and color based on the ragdoll state.
+         */
+        function updateStatusOverlay() {
+            const statusDiv = document.getElementById('ragdoll-status');
+            
+            if (!ragdollBodies || ragdollBodies.length === 0) {
+                 statusDiv.textContent = "Ragdoll Status: Loading...";
+                 statusDiv.style.backgroundColor = '#607d8b';
+                 return;
+            }
+
+            const isGrabbed = isHolding && grabbedObject && grabbedObject.mesh.userData.isRagdollPart;
+            
+            if (isGrabbed) {
+                statusDiv.textContent = "Ragdoll Status: GRABBED (Floppy)";
+                statusDiv.style.backgroundColor = '#FF9800'; 
+            } else if (ragdollCurrentState === STATE_STANDING) {
+                statusDiv.textContent = "Ragdoll Status: STANDING (Stiff)";
+                statusDiv.style.backgroundColor = '#4CAF50'; 
+            } else { 
+                statusDiv.textContent = "Ragdoll Status: FLOPPY (Relaxed)";
+                statusDiv.style.backgroundColor = '#F44336'; 
+            }
+        }
+
+        /**
+         * Sets the stiffness of all ragdoll joints.
+         */
+        function setJointStiffness(state) {
+            const angle = state === STATE_STANDING ? RAGDOLL_ANGLE_STIFF : RAGDOLL_ANGLE_FLOPPY;
+            const twistAngle = angle / 2;
+
+            ragdollConstraints.forEach(c => {
+                c.angle = angle;
+                c.twistAngle = twistAngle;
+            });
+            
+            const torsoBody = ragdollBodies.find(b => b.userData.name === "Torso");
+            if (torsoBody) {
+                 torsoBody.angularDamping = (state === STATE_STANDING) ? TORSO_ANGULAR_DAMPING : FLOPPY_ANGULAR_DAMPING;
+            }
+            
+            ragdollCurrentState = state;
+        }
+
+        /**
+         * Creates and returns a Three.js Mesh and a Cannon.js Body for the ragdoll.
+         * Special handling for the 'Head' to apply the smiley face texture.
+         */
+        function createPart(config, x, y, z) {
+            const geometry = new THREE.BoxGeometry(config.size.x, config.size.y, config.size.z);
+            let mesh;
+            
+            if (config.name === "Head") {
+                const headColor = config.color;
+                // Create the smiley face texture
+                const smileyTexture = createSmileyTexture(64, headColor);
+                
+                // Material for the face (using BasicMaterial with the texture)
+                const faceMaterial = new THREE.MeshBasicMaterial({ map: smileyTexture, side: THREE.FrontSide });
+                // Material for the sides (using the original PhongMaterial)
+                const sideMaterial = new THREE.MeshPhongMaterial({ color: headColor, shininess: 80 });
+
+                // BoxGeometry face order: +X, -X, +Y, -Y, +Z, -Z
+                // We want the smiley on the +Z face (index 4)
+                const materials = [
+                    sideMaterial, // 0: Right (+X)
+                    sideMaterial, // 1: Left (-X)
+                    sideMaterial, // 2: Top (+Y)
+                    sideMaterial, // 3: Bottom (-Y)
+                    faceMaterial, // 4: Front (+Z) <-- SMILEY FACE
+                    sideMaterial  // 5: Back (-Z)
+                ];
+
+                mesh = new THREE.Mesh(geometry, materials);
+            } else {
+                // Standard parts use the PhongMaterial
+                const material = new THREE.MeshPhongMaterial({ color: config.color, shininess: 80 });
+                mesh = new THREE.Mesh(geometry, material);
+            }
+            
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            mesh.position.set(x, y, z);
+            scene.add(mesh);
+
+            const shape = new CANNON.Box(new CANNON.Vec3(config.size.x / 2, config.size.y / 2, config.size.z / 2));
+            const body = new CANNON.Body({ mass: config.mass, shape: shape, position: new CANNON.Vec3(x, y, z), material: standardMaterial });
+            
+            body.userData = { name: config.name, index: config.index };
+
+            world.addBody(body);
+
+            mesh.userData.physicsBody = body;
+            mesh.userData.isRagdollPart = true;
+
+            ragdollBodies.push(body);
+            ragdollMeshes.push(mesh);
+
+            return { mesh, body };
+        }
+
+        /**
+         * Creates a Cannon.js ConeTwistConstraint (joint).
+         */
+        function connectBodies(bodyA, bodyB, pivotA, pivotB, axisA, axisB) {
+            const c = new CANNON.ConeTwistConstraint(bodyA, bodyB, {
+                pivotA: pivotA,
+                pivotB: pivotB,
+                axisA: axisA,
+                axisB: axisB,
+            });
+
+            c.angle = RAGDOLL_ANGLE_STIFF; 
+            c.twistAngle = RAGDOLL_ANGLE_STIFF / 2;
+            
+            world.addConstraint(c);
+            ragdollConstraints.push(c);
+        }
+
+        /**
+         * Clears all existing ragdoll parts and constraints.
+         */
+        function clearRagdoll() {
+            ragdollConstraints.forEach(c => world.removeConstraint(c));
+            ragdollBodies.forEach(b => world.removeBody(b));
+            ragdollMeshes.forEach(m => scene.remove(m));
+
+            ragdollBodies = [];
+            ragdollMeshes = [];
+            ragdollConstraints = [];
+        }
+
+        /**
+         * Builds the ragdoll structure in the STANDING state at a specified position.
+         */
+        function buildRagdoll(x, y, z) {
+            clearRagdoll();
+            
+            const parts = {};
+            const basePos = new THREE.Vector3(x, y, z);
+
+            const TORSO_H = partConfigs[1].size.y; 
+            const TORSO_W = partConfigs[1].size.x; 
+            const HEAD_H = partConfigs[0].size.y;   
+            const ARM_H = partConfigs[2].size.y;    
+            const ARM_W = partConfigs[2].size.x;    
+            const LEG_H = partConfigs[4].size.y;    
+            const LEG_W = partConfigs[4].size.x;    
+
+            // 1. Torso
+            parts.Torso = createPart(partConfigs[1], basePos.x, basePos.y, basePos.z);
+            
+            // 2. Head 
+            const headY = basePos.y + (TORSO_H / 2) + (HEAD_H / 2);
+            parts.Head = createPart(partConfigs[0], basePos.x, headY, basePos.z);
+            
+            // 3. Arms 
+            const armY = basePos.y + (TORSO_H / 2) - (ARM_H / 2); 
+            const shoulderOffset = (TORSO_W / 2) + (ARM_W / 2); 
+            parts.L_Arm = createPart(partConfigs[2], basePos.x - shoulderOffset, armY, basePos.z);
+            parts.R_Arm = createPart(partConfigs[3], basePos.x + shoulderOffset, armY, basePos.z);
+
+            // 4. Legs 
+            const legY = basePos.y - (TORSO_H / 2) - (LEG_H / 2);
+            const hipOffset = LEG_W / 2; 
+            parts.L_Leg = createPart(partConfigs[4], basePos.x - hipOffset, legY, basePos.z);
+            parts.R_Leg = createPart(partConfigs[5], basePos.x + hipOffset, legY, basePos.z);
+
+            // --- Connect Joints ---
+            
+            // 1. Neck Joint (Head to Torso)
+            connectBodies(
+                parts.Head.body, parts.Torso.body, 
+                new CANNON.Vec3(0, -HEAD_H / 2, 0), 
+                new CANNON.Vec3(0, TORSO_H / 2, 0),  
+                new CANNON.Vec3(0, 1, 0), new CANNON.Vec3(0, 1, 0)
+            );
+
+            // 2. Left Shoulder Joint
+            connectBodies(
+                parts.L_Arm.body, parts.Torso.body, 
+                new CANNON.Vec3(0, ARM_H / 2, 0),    
+                new CANNON.Vec3(-TORSO_W / 2, TORSO_H / 2, 0), 
+                new CANNON.Vec3(0, 1, 0), new CANNON.Vec3(0, 1, 0)
+            );
+
+            // 3. Right Shoulder Joint
+            connectBodies(
+                parts.R_Arm.body, parts.Torso.body, 
+                new CANNON.Vec3(0, ARM_H / 2, 0),    
+                new CANNON.Vec3(TORSO_W / 2, TORSO_H / 2, 0), 
+                new CANNON.Vec3(0, 1, 0), new CANNON.Vec3(0, 1, 0)
+            );
+
+            // 4. Left Hip Joint
+            connectBodies(
+                parts.L_Leg.body, parts.Torso.body, 
+                new CANNON.Vec3(0, LEG_H / 2, 0),    
+                new CANNON.Vec3(-hipOffset, -TORSO_H / 2, 0), 
+                new CANNON.Vec3(0, 1, 0), new CANNON.Vec3(0, 1, 0)
+            );
+
+            // 5. Right Hip Joint
+            connectBodies(
+                parts.R_Leg.body, parts.Torso.body, 
+                new CANNON.Vec3(0, LEG_H / 2, 0),    
+                new CANNON.Vec3(hipOffset, -TORSO_H / 2, 0), 
+                new CANNON.Vec3(0, 1, 0), new CANNON.Vec3(0, 1, 0)
+            );
+            
+            setJointStiffness(STATE_STANDING);
+        }
+
+        /**
+         * Creates an isolated shape (cube or sphere) and adds it to the scene.
+         */
+        function createShapeAndAssign(type, x, z, color) {
+            let geometry, bodyShape;
+            const H = CUBE_SIZE; 
+            const R = H / 2;     
+            let initialY = R;    
+
+            switch (type) {
+                case 'box':
+                    geometry = new THREE.BoxGeometry(H, H, H);
+                    bodyShape = new CANNON.Box(new CANNON.Vec3(R, R, R));
+                    break;
+                case 'sphere':
+                    geometry = new THREE.SphereGeometry(R, 32, 32);
+                    bodyShape = new CANNON.Sphere(R);
+                    break;
+                default:
+                    return;
+            }
+
+            const body = new CANNON.Body({ mass: SHAPE_MASS, shape: bodyShape, position: new CANNON.Vec3(x, initialY + 0.1, z), material: standardMaterial });
+            world.addBody(body);
+
+            const material = new THREE.MeshPhongMaterial({ color: color });
+            const mesh = new THREE.Mesh(geometry, material);
+            mesh.castShadow = true;  
+            mesh.receiveShadow = true;
+            scene.add(mesh);
+
+            mesh.userData.physicsBody = body;
+            mesh.userData.isRagdollPart = false;
+            mesh.userData.isPlatform = false;
+
+            const interactiveObject = { mesh, body, initialPosition: { x, y: initialY + 0.1, z }, isStructural: false };
+            interactiveObjects.push(interactiveObject);
+            return interactiveObject;
+        }
+
+        /**
+         * Creates a grab-able, floating platform, starting as Dynamic.
+         */
+        function createFloatingPlatform(x, y, z) {
+            const H = PLATFORM_SIZE.y;
+            const sizeVec = new CANNON.Vec3(PLATFORM_SIZE.x / 2, H / 2, PLATFORM_SIZE.z / 2);
+
+            const bodyShape = new CANNON.Box(sizeVec);
+            
+            const body = new CANNON.Body({ 
+                mass: SHAPE_MASS * 4, 
+                type: CANNON.Body.DYNAMIC, 
+                fixedRotation: true,      
+                shape: bodyShape, 
+                material: standardMaterial,
+                linearDamping: 0.05       
+            });
+
+            body.position.set(x, y, z);
+            world.addBody(body);
+
+            const material = new THREE.MeshStandardMaterial({ 
+                color: 0x03a9f4, 
+                metalness: 0.7,
+                roughness: 0.2
+            });
+            const geometry = new THREE.BoxGeometry(PLATFORM_SIZE.x, H, PLATFORM_SIZE.z);
+            const mesh = new THREE.Mesh(geometry, material);
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            scene.add(mesh);
+
+            mesh.userData.physicsBody = body;
+            mesh.userData.isRagdollPart = false;
+            mesh.userData.isPlatform = true;
+
+            const interactiveObject = { mesh, body, initialPosition: new THREE.Vector3(x, y, z), isStructural: false };
+            interactiveObjects.push(interactiveObject);
+            
+            floatingPlatform = interactiveObject;
+
+            return interactiveObject;
+        }
+        
+        /**
+         * Resets all shapes (cube, sphere, ragdoll, platforms) to their starting positions
+         */
+        function respawnAllShapes() {
+            releaseObject(); 
+            exitRotationMode(); // Ensure rotation is off when respawning
+            removeGhostMesh(); 
+
+            // Remove all existing structural objects (built pieces)
+            structuralObjects.forEach(obj => {
+                scene.remove(obj.mesh);
+                world.removeBody(obj.body);
+            });
+            structuralObjects = [];
+
+            // Filter out structural objects from the main interactive list, then remove
+            const initialInteractiveObjects = interactiveObjects.filter(obj => !obj.isStructural);
+
+            initialInteractiveObjects.forEach(obj => {
+                scene.remove(obj.mesh);
+                world.removeBody(obj.body);
+            });
+            
+            interactiveObjects = [];
+            floatingPlatform = null; 
+
+            clearRagdoll();
+            currentGroundBody = null; // Reset ground body tracking
+
+            // 4. Create initial objects
+            createShapeAndAssign('box', 0, 10, 0xff6600);      
+            createShapeAndAssign('sphere', -5, 10, 0x00aaff);  
+            
+            // --- Create Single Floating Platform ---
+            if (PLATFORM_COUNT > 0) {
+                createFloatingPlatform(5, playerHeight + 3, 0); 
+            }
+            
+            // 5. Build the standing ragdoll
+            buildRagdoll(RAGDOLL_START_X, RAGDOLL_START_Y, RAGDOLL_START_Z); 
+        }
+        
+        /**
+         * Respawn the player to the center of the map (0, 1.8, 0).
+         */
+        function respawnPlayerToCenter() {
+            playerBody.position.set(0, playerHeight + 0.5, 0);
+            playerBody.velocity.set(0, 0, 0);
+            playerBody.angularVelocity.set(0, 0, 0);
+            yawObject.rotation.y = 0; 
+            pitchObject.rotation.x = 0;
+        }
+
+        /**
+         * The combined full respawn called by the 'T' key.
+         */
+        function fullRespawn() {
+            respawnAllShapes(); 
+            respawnPlayerToCenter(); 
+        }
+        
+        // 1. Initialize Three.js and Cannon.js
+        function init() {
+            // --- Scene Setup (Three.js) ---
+            scene = new THREE.Scene();
+            
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true; 
+            renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+            document.body.appendChild(renderer.domElement);
+            
+            // --- Create the Cartoon Gradient Skybox and Clouds ---
+            createGradientSky();
+
+            // Cloud Material (Defined once for 1000 clouds for efficiency)
+            cloudMaterial = new THREE.MeshLambertMaterial({ 
+                color: 0xffffff, 
+                flatShading: true, 
+                opacity: 0.95,
+                transparent: true
+            });
+            createClouds(); // Now creates 1000 clouds
+
+            // Light Setup
+            scene.add(new THREE.AmbientLight(0xffffff, 0.8)); 
+            
+            directionalLight = new THREE.DirectionalLight(0xffffff, 1.5); 
+            directionalLight.position.set(10, 20, 10);
+            directionalLight.castShadow = true;
+            directionalLight.shadow.mapSize.width = 1024;
+            directionalLight.shadow.mapSize.height = 1024;
+            directionalLight.shadow.camera.near = 0.5;
+            directionalLight.shadow.camera.far = 50;
+            directionalLight.shadow.camera.left = -20;
+            directionalLight.shadow.camera.right = 20;
+            directionalLight.shadow.camera.top = 20;
+            directionalLight.shadow.camera.bottom = -20;
+            scene.add(directionalLight);
+
+
+            // --- Physics World Setup (Cannon.js) ---
+            world = new CANNON.World();
+            world.gravity.set(0, -30, 0); 
+            world.broadphase = new CANNON.NaiveBroadphase();
+            // IMPORTANT: Increased solver iterations for better constraint stability and collision fidelity
+            world.solver.iterations = 30; 
+
+            // --- Contact and Material Setup ---
+            standardMaterial = new CANNON.Material("standard"); 
+            const contactMaterial = new CANNON.ContactMaterial(
+                standardMaterial, 
+                standardMaterial, 
+                {
+                    friction: 0.8,     
+                    restitution: 0.1   
+                }
+            );
+            world.addContactMaterial(contactMaterial);
+            // ------------------------------------
+
+            // Initialize Raycaster
+            raycaster = new THREE.Raycaster();
+
+            // --- Ground Plane ---
+            const groundThickness = 1;
+            const groundShape = new CANNON.Box(new CANNON.Vec3(GROUND_SIZE / 2, groundThickness / 2, GROUND_SIZE / 2));
+            const groundBody = new CANNON.Body({ mass: 0, shape: groundShape, material: standardMaterial });
+            groundBody.position.set(0, -groundThickness / 2, 0); 
+            world.addBody(groundBody);
+
+            // --- Ground Mesh ---
+            const groundGeometry = new THREE.PlaneGeometry(GROUND_SIZE, GROUND_SIZE);
+            const checkerTexture = createCheckerboardTexture(); 
+            const groundMaterial = new THREE.MeshPhongMaterial({ 
+                map: checkerTexture, 
+                side: THREE.DoubleSide 
+            });
+            
+            const groundMesh = new THREE.Mesh(groundGeometry, groundMaterial);
+            groundMesh.rotation.x = -Math.PI / 2;
+            groundMesh.receiveShadow = true; 
+            scene.add(groundMesh);
+
+            // --- Player Body (Cannon.js) ---
+            const playerShape = new CANNON.Cylinder(playerRadius, playerRadius, playerHeight, 8);
+            playerBody = new CANNON.Body({
+                mass: 5,
+                shape: playerShape,
+                material: standardMaterial, 
+                fixedRotation: true 
+            });
+            playerBody.position.set(0, playerHeight, 0);
+            world.addBody(playerBody);
+            
+            // --- Player Shadow Caster (Three.js) ---
+            const shadowRadius = playerRadius * 1.5; 
+            const shadowGeometry = new THREE.CircleGeometry(shadowRadius, 32); 
+            const shadowMaterial = new THREE.MeshBasicMaterial({ 
+                color: 0x000000, 
+                transparent: true, 
+                opacity: 0.5 
+            }); 
+            
+            playerShadowMesh = new THREE.Mesh(shadowGeometry, shadowMaterial);
+            playerShadowMesh.rotation.x = -Math.PI / 2; 
+            playerShadowMesh.position.y = 0.01; 
+            playerShadowMesh.receiveShadow = false; 
+            playerShadowMesh.castShadow = false; 
+            scene.add(playerShadowMesh);
+
+
+            // Initialize the shapes and the ragdoll (it starts STANDING)
+            respawnAllShapes(); 
+
+            // --- Camera Control Objects ---
+            pitchObject = new THREE.Object3D();
+            pitchObject.position.y = playerHeight / 2; 
+            pitchObject.add(camera);
+
+            yawObject = new THREE.Object3D();
+            yawObject.add(pitchObject);
+
+            scene.add(yawObject);
+
+            // Set up event listeners
+            setupControls();
+            window.addEventListener('resize', onWindowResize);
+
+            // Start the main game loop
+            animate();
+        }
+
+        // --- 4. Window Resize Handling ---
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // Initialize the application when the window loads
+        window.onload = init;
+    </script>
+</body>
+</html>
